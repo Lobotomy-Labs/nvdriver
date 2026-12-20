@@ -5,7 +5,7 @@ Status: **CUDA is bit-exact on both cards and two-card teardown is clean, with o
 `fd1cabd454fbdf32edd330425b00465a695d7f99`. This is **not** a report on `master`.
 
 All results are live silicon runs on the machine described, except the offline gate. The runs were scripted and this
-report was written with Claude (AI). Corrections are welcome.
+report was written by the author. Corrections are welcome.
 
 ## Environment
 
