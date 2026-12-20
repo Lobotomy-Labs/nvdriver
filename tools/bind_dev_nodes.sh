@@ -114,10 +114,12 @@ stock_nvidia_modeset_loaded() {
 
 DEVFILE_UID=0
 DEVFILE_GID=0
-DEVFILE_MODE_OCT="0666"
+DEVFILE_MODE_OCT="0600"
+DEVFILE_POLICY_PRESENT=0
 
 is_u32_dec() {
     local v="$1"
+    local LC_ALL=C
     [[ "$v" =~ ^[0-9]+$ ]] || return 1
     v="${v#"${v%%[!0]*}"}"
     [ -n "$v" ] || return 0
@@ -130,7 +132,8 @@ load_devnode_policy() {
     local uid="" gid="" mode_dec="" key val
     DEVFILE_UID=0
     DEVFILE_GID=0
-    DEVFILE_MODE_OCT="0666"
+    DEVFILE_MODE_OCT="0600"
+    DEVFILE_POLICY_PRESENT=0
     if [ ! -e "$params" ]; then
         return 0
     fi
@@ -155,14 +158,41 @@ load_devnode_policy() {
     DEVFILE_GID="$(( 10#$gid ))"
     # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
     DEVFILE_MODE_OCT=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
+    DEVFILE_POLICY_PRESENT=1
 }
 
 apply_devnode_policy() {
     local dst="$1"
+    local created="${2:-0}"
+    local target_uid="$DEVFILE_UID"
+    local target_gid="$DEVFILE_GID"
+    local target_mode="$DEVFILE_MODE_OCT"
+    [ ! -L "$dst" ] || return 1
+    if [ "$created" -eq 0 ]; then
+        [ -c "$dst" ] || return 0
+        # When procfs params are absent, udev-only mode 0 is active, or the kernel
+        # is at the unrestricted 0:0/0666 default, leave pre-existing nodes alone so
+        # we never widen or clobber administrator/udev-provisioned permissions.
+        if [ "$DEVFILE_POLICY_PRESENT" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+            return 0
+        fi
+        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ] && [ "$target_mode" = "0666" ]; then
+            return 0
+        fi
+    else
+        # Newly created nodes start at 0000; if params are absent or mode is 0
+        # (udev-only provisioning), leave root-only 0600 until udev runs.
+        if [ "$DEVFILE_POLICY_PRESENT" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+            target_uid=0
+            target_gid=0
+            target_mode="0600"
+        fi
+    fi
     # Drop access before chown so there is no window where a stale mode exposes the node.
-    chmod 0000 "$dst"
-    chown --no-dereference "${DEVFILE_UID}:${DEVFILE_GID}" "$dst"
-    chmod "$DEVFILE_MODE_OCT" "$dst"
+    # Explicit || return 1 keeps fail-closed semantics even if a caller disables errexit.
+    chmod 0000 "$dst" || return 1
+    chown --no-dereference "${target_uid}:${target_gid}" "$dst" || return 1
+    chmod "$target_mode" "$dst" || return 1
 }
 
 unbind_one() {
@@ -233,14 +263,16 @@ case "$MODE" in
         # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
         if selected nvidiactl && grep -qE '^\s*195\s+(nvidia-ctl|nvidiactl)$' /proc/devices 2>/dev/null; then
+            ctl_created=0
             if [ -L /dev/nvidiactl ] || [ ! -c /dev/nvidiactl ] || [ "$(stat -Lc '%t:%T' /dev/nvidiactl 2>/dev/null || true)" != "c3:ff" ]; then
                 if mountpoint -q /dev/nvidiactl 2>/dev/null; then
                     umount /dev/nvidiactl
                 fi
                 rm -f /dev/nvidiactl
                 mknod -m 0000 /dev/nvidiactl c 195 255
+                ctl_created=1
             fi
-            apply_devnode_policy /dev/nvidiactl
+            apply_devnode_policy /dev/nvidiactl "$ctl_created"
         elif selected nvidiactl; then
             bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || record_alias_failure
         fi
@@ -263,14 +295,16 @@ case "$MODE" in
                 selected "nvidia${idx}" || continue
                 hex_idx=$(printf '%x' "$idx")
                 dst="/dev/nvidia${idx}"
+                gpu_created=0
                 if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
                     if mountpoint -q "$dst" 2>/dev/null; then
                         umount "$dst"
                     fi
                     rm -f "$dst"
                     mknod -m 0000 "$dst" c 195 "$idx"
+                    gpu_created=1
                 fi
-                apply_devnode_policy "$dst"
+                apply_devnode_policy "$dst" "$gpu_created"
             done
         else
             for src in "${gpu_sources[@]}"; do

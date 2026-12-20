@@ -5,6 +5,7 @@ params-stock-580.golden is stock 580.196.07's params with default options [O]; w
 set to the same meaning, nvdriver's text may differ from it only in ModifyDeviceFiles (procfs_params.h).
 """
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLD = ROOT / "tests/procfs-params"
+BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 
 
 @unittest.skipUnless(shutil.which("cc"), "requires cc")
@@ -101,7 +103,7 @@ class ProcfsParams(unittest.TestCase):
         self.assertNotIn(".mode = 0666", uvm_src)
         self.assertNotIn(".mode  = 0666", modeset_src)
 
-    def _run_bind_dev_nodes(self, params_text):
+    def _run_bind_dev_nodes(self, params_text, chown_status=0):
         bash = shutil.which("bash")
         if bash is None or not Path("/dev/null").is_char_device():
             self.skipTest("bash or /dev/null char device not available")
@@ -118,11 +120,8 @@ class ProcfsParams(unittest.TestCase):
             if params_text is not None:
                 (root / "proc/driver/nvidia/params").write_text(params_text)
             source = (ROOT / "tools/bind_dev_nodes.sh").read_text(encoding="utf-8")
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
-            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
-                "/run/.containerenv", f"{root}/run/.containerenv"
-            )
+            # Rewrite fixed host paths in one pass so temporary roots containing /proc/ or /sys/ are safe.
+            source = BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
             # Regular files stand in for char devices so pre-existing non-symlink nodes are exercised.
             source = source.replace(" -c ", " -f ")
             script = root / "bind_dev_nodes.sh"
@@ -130,7 +129,12 @@ class ProcfsParams(unittest.TestCase):
             log = root / "commands.log"
             for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir"):
                 cmd = root / "bin" / name
-                status = 1 if name == "mountpoint" else 0
+                if name == "mountpoint":
+                    status = 1
+                elif name == "chown":
+                    status = chown_status
+                else:
+                    status = 0
                 cmd.write_text(
                     '#!/bin/sh\n'
                     'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
@@ -193,6 +197,43 @@ class ProcfsParams(unittest.TestCase):
             proc, lines, _ = self._run_bind_dev_nodes(bad)
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(lines, [])
+
+    def test_bind_dev_nodes_fails_closed_when_params_absent(self):
+        proc, lines, root = self._run_bind_dev_nodes(None)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ctl = f"{root}/dev/nvidiactl"
+        gpu0 = f"{root}/dev/nvidia0"
+        # Newly created node falls back to root-only 0600, never 0666.
+        self.assertIn(f"mknod -m 0000 {ctl} c 195 255", lines)
+        self.assertIn(f"chown --no-dereference 0:0 {ctl}", lines)
+        self.assertIn(f"chmod 0600 {ctl}", lines)
+        self.assertNotIn(f"chmod 0666 {ctl}", lines)
+        # Pre-existing node is left untouched when params are absent.
+        self.assertFalse(any(gpu0 in line for line in lines), lines)
+
+    def test_bind_dev_nodes_preserves_existing_nodes_for_udev_zero_and_default_mode(self):
+        for params, expected_ctl_mode in (
+            ("DeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 0\n", "0600"),
+            ("DeviceFileUID: 0\nDeviceFileGID: 0\nDeviceFileMode: 438\n", "0666"),
+        ):
+            with self.subTest(expected_ctl_mode=expected_ctl_mode):
+                proc, lines, root = self._run_bind_dev_nodes(params)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ctl = f"{root}/dev/nvidiactl"
+                gpu0 = f"{root}/dev/nvidia0"
+                self.assertIn(f"chmod {expected_ctl_mode} {ctl}", lines)
+                self.assertFalse(any(gpu0 in line for line in lines), lines)
+
+    def test_bind_dev_nodes_stops_before_final_chmod_when_chown_fails(self):
+        proc, lines, root = self._run_bind_dev_nodes(
+            "DeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n",
+            chown_status=1,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        ctl = f"{root}/dev/nvidiactl"
+        self.assertIn(f"chmod 0000 {ctl}", lines)
+        self.assertIn(f"chown --no-dereference 1000:44 {ctl}", lines)
+        self.assertNotIn(f"chmod 0660 {ctl}", lines)
 
 
 if __name__ == "__main__":
