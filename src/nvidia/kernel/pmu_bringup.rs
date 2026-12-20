@@ -118,6 +118,14 @@ unsafe extern "C" {
         fault_fbpa: u32,
         fault_value: u32,
     );
+    fn nv_rs_hbm_clock_quiesce_abort_log(
+        gpu_id: u32,
+        reason: u32,
+        active_ndiv: u32,
+        detail: u32,
+        dbe_urgent: u32,
+        streak: u32,
+    );
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
@@ -3385,17 +3393,47 @@ fn run_runtime_engines(
                                         crate::rmapi_node::hbm_sched_held_mask(this_gpu_id) == 0
                                             || tick_aux.hbm_session.state
                                                 == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
+                                    let mut quiesce_abort: Option<(
+                                        nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason,
+                                        u32,
+                                    )> = None;
                                     let deferred_out = if tick_aux
                                         .hbm_deferred
                                         .has_pending_hw_step(&tick_aux.hbm_session)
                                     {
-                                        if can_start_hw_step
-                                            && (hbm_quiescent || active_quiesce)
-                                            && crate::rmapi_node::reserve_hbm_instability_slot(
-                                                this_gpu_id,
-                                            )
-                                            && unsafe { nv_rs_rmapi_node_trylock() } != 0
-                                        {
+                                        if !can_start_hw_step {
+                                            if active_quiesce {
+                                                quiesce_abort = Some((
+                                                    nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::SchedHeld,
+                                                    crate::rmapi_node::hbm_sched_held_mask(this_gpu_id),
+                                                ));
+                                            }
+                                            None
+                                        } else if !(hbm_quiescent || active_quiesce) {
+                                            None
+                                        } else if !crate::rmapi_node::reserve_hbm_instability_slot(
+                                            this_gpu_id,
+                                        ) {
+                                            if active_quiesce {
+                                                quiesce_abort = Some((
+                                                    nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::InstabilitySlotBusy,
+                                                    0,
+                                                ));
+                                            }
+                                            None
+                                        } else if {
+                                            // SAFETY: `nv_rs_rmapi_node_trylock` is a non-blocking C mutex_trylock helper paired with `nv_rs_rmapi_node_unlock` on the else branch.
+                                            let locked = unsafe { nv_rs_rmapi_node_trylock() };
+                                            locked == 0
+                                        } {
+                                            if active_quiesce {
+                                                quiesce_abort = Some((
+                                                    nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::RmapiLockBusy,
+                                                    0,
+                                                ));
+                                            }
+                                            None
+                                        } else {
                                             let existing_owned =
                                                 crate::rmapi_node::hbm_sched_pause_mask(
                                                     this_gpu_id,
@@ -3438,6 +3476,7 @@ fn run_runtime_engines(
                                             } else {
                                                 false
                                             };
+                                            let mut last_pgraph_status = 0u32;
                                             let drained = if paused && active_quiesce {
                                                 // Under sustained load (#1538), wait with PFIFO
                                                 // runlists paused for in-flight GR work to drain
@@ -3455,8 +3494,10 @@ fn run_runtime_engines(
                                                     let Ok(st) = regs.read32(
                                                         nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
                                                     ) else {
+                                                        last_pgraph_status = u32::MAX;
                                                         break;
                                                     };
+                                                    last_pgraph_status = st;
                                                     if st == u32::MAX {
                                                         break;
                                                     }
@@ -3501,6 +3542,24 @@ fn run_runtime_engines(
                                             } else {
                                                 None
                                             };
+                                            if active_quiesce && out.is_none() {
+                                                quiesce_abort = Some(if !paused {
+                                                    (
+                                                        nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::SchedDisableFailed,
+                                                        saved_sched.unwrap_or(u32::MAX),
+                                                    )
+                                                } else if !drained {
+                                                    (
+                                                        nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::PgraphDrainTimeout,
+                                                        last_pgraph_status,
+                                                    )
+                                                } else {
+                                                    (
+                                                        nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::PreWriteBusy,
+                                                        0,
+                                                    )
+                                                });
+                                            }
                                             let clock_unknown = !tick_aux.hbm_session
                                                 .is_clock_verified(inherited_clock_unknown);
                                             crate::rmapi_node::set_hbm_clock_unknown(
@@ -3517,8 +3576,6 @@ fn run_runtime_engines(
                                             }
                                             unsafe { nv_rs_rmapi_node_unlock() };
                                             out
-                                        } else {
-                                            None
                                         }
                                     } else {
                                         tick_aux.hbm_deferred.poll_and_apply_quiesced(
@@ -3529,6 +3586,27 @@ fn run_runtime_engines(
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         )
                                     };
+                                    if let Some((reason, detail)) = quiesce_abort {
+                                        if let Some(streak) =
+                                            tick_aux.hbm_deferred.record_quiesce_abort(reason)
+                                        {
+                                            // SAFETY: pure integer arguments to C pr_warn_ratelimited logger.
+                                            unsafe {
+                                                nv_rs_hbm_clock_quiesce_abort_log(
+                                                    this_gpu_id,
+                                                    reason as u32,
+                                                    u32::from(
+                                                        tick_aux.hbm_session.backoff.active_ndiv,
+                                                    ),
+                                                    detail,
+                                                    u32::from(tick_aux.hbm_deferred.dbe_urgent),
+                                                    streak,
+                                                );
+                                            }
+                                        }
+                                    } else if deferred_out.is_some() || !active_quiesce {
+                                        tick_aux.hbm_deferred.clear_quiesce_abort();
+                                    }
                                     if hw_idle_sample.is_some() {
                                         pmu_pmgr::reset_hw_idle_counters(regs);
                                     }
