@@ -51,6 +51,23 @@ pub const fn is_reserved_internal_client(handle: u32) -> bool {
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
 
+/// Maximum recursion depth of `update_pending` and parent-walk cap of `is_in_subtree`.
+pub const MAX_WALK_DEPTH: u8 = 16;
+
+/// Maximum allowed resource nesting depth below a client root (#1953).
+///
+/// Across every compiled-in RM resource table (580 `resources::RESOURCES` and the 615/620/621
+/// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
+/// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
+/// `gpu.rs::depends_on` has maximum acyclic chain length 4 (`VASPACE -> ContextShare -> Channel
+/// -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes (`0x02`
+/// `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
+/// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
+/// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
+/// `depends_on` headroom below [`MAX_WALK_DEPTH`], guaranteeing allocation-free `update_pending`
+/// never omits a descendant and always destroys descendants before ancestors.
+pub const MAX_RESOURCE_DEPTH: u8 = 8;
+
 const CLASS_PRIVILEGED: u32 = 0x200;
 const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
 const CLASS_INTERNAL_ONLY: u32 = 0x80;
@@ -992,6 +1009,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !parent_in_server {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        if !self.parent_depth_ok(dst_client, dst_parent) {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
         if !self.may_share_from(caller, src_client, Some(&src)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -1076,7 +1096,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1198,7 +1220,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1233,6 +1257,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
+    /// nesting depth within [`MAX_RESOURCE_DEPTH`] (client root is depth 0; direct children are
+    /// depth 1). Allocation-free O([`MAX_RESOURCE_DEPTH`]) parent walk (#1953).
+    fn parent_depth_ok(&self, client: u32, parent: u32) -> bool {
+        if parent == client {
+            return true;
+        }
+        let mut cur = parent;
+        for _ in 0..(MAX_RESOURCE_DEPTH - 1) {
+            let Some(slot) = self.resource_slot(client, cur) else {
+                return false;
+            };
+            let Some(res) = self.resources[slot] else {
+                return false;
+            };
+            if res.parent == client {
+                return true;
+            }
+            if res.parent == 0 || res.parent == cur {
+                return false;
+            }
+            cur = res.parent;
+        }
+        false
     }
 
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
@@ -1493,6 +1543,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
             }
+            if !self.parent_depth_ok(request.root, parent.handle) {
+                return status::INVALID_OBJECT_PARENT;
+            }
         }
         if request.class == 0x83de && !caller.is_kernel() {
             let st = self.debugger_target(caller, request.root, params);
@@ -1674,6 +1727,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
             return status::INVALID_OBJECT_PARENT;
         }
+        if !self.parent_depth_ok(root, parent_obj.handle) {
+            return status::INVALID_OBJECT_PARENT;
+        }
         if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
             return status::INVALID_OBJECT_HANDLE;
         }
@@ -1803,7 +1859,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &O,
         depth: u8,
     ) {
-        if depth >= 16 {
+        if depth >= MAX_WALK_DEPTH {
             return;
         }
         let Some(current) = self.resources[slot] else {
@@ -1885,7 +1941,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..16 {
+        for _ in 0..MAX_WALK_DEPTH {
             let Some(res) = current else {
                 return false;
             };

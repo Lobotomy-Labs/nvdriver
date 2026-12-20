@@ -1374,3 +1374,136 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
 }
+
+#[test]
+fn resource_nesting_bound_rejects_excess_depth_and_preserves_descendant_first_destruction() {
+    let mut server: Server<4, 32> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let client = client(&mut server, &mut objects);
+
+    // Nest `NV01_EVENT` (`0x05`, `any_parent: true`, 24-byte required params) down to
+    // `MAX_RESOURCE_DEPTH` (depth 1..=8).
+    let mut handles = Vec::new();
+    let mut parent = client;
+    let mut params = [0u8; 24];
+    for depth in 1..=MAX_RESOURCE_DEPTH {
+        let mut req = Alloc {
+            root: client,
+            parent,
+            new: 0x5000 + u32::from(depth),
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut req, true, &mut params, &mut objects),
+            status::OK,
+            "depth {depth} must be allowed"
+        );
+        handles.push(req.new);
+        parent = req.new;
+    }
+
+    // Attempting depth MAX_RESOURCE_DEPTH + 1 must fail with INVALID_OBJECT_PARENT on every
+    // insertion path (`alloc`, `dup_resource`, `import_resource`, `alloc_internal_resource`,
+    // `insert_gsp_mirror`).
+    let mut too_deep = Alloc {
+        root: client,
+        parent,
+        new: 0x5100,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut too_deep, true, &mut params, &mut objects),
+        status::INVALID_OBJECT_PARENT
+    );
+    let mut dup_h = 0x5101;
+    assert_eq!(
+        server.dup_resource(&CALLER, client, parent, &mut dup_h, client, handles[0]),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut imp_h = 0x5102;
+    assert_eq!(
+        server.import_resource(&CALLER, client, parent, &mut imp_h, 0x05, 0xa4ecfc, false),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut int_h = 0x5103;
+    assert_eq!(
+        server.alloc_internal_resource(client, parent, &mut int_h, 0x05),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(
+        server.insert_gsp_mirror(&CALLER, client, parent, 0x5104, 0x05),
+        status::INVALID_OBJECT_PARENT
+    );
+
+    // Freeing the client must destroy every descendant strictly before its ancestor, then client,
+    // leaving no resources behind.
+    let freed = server.free(&CALLER, client, client, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    assert!(freed.client);
+    let mut expected: Vec<u32> = handles.iter().copied().rev().collect();
+    expected.push(client);
+    assert_eq!(objects.destroyed, expected);
+    assert!(
+        handles.iter().all(|&h| server.object(client, h).is_none()),
+        "all nested handles must be removed on client free"
+    );
+
+    // Static invariant: every non-`any_parent` class hierarchy across all compiled-in tables
+    // stays acyclic and strictly below MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH.
+    fn assert_table_depth_bounded(table: &[ResourceDescriptor]) {
+        let mut children: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut roots = Vec::new();
+        for d in table {
+            if d.any_parent {
+                continue;
+            }
+            if d.parents.is_empty() {
+                roots.push(d.internal_class);
+            } else {
+                for &p in d.parents {
+                    children.entry(p).or_default().push(d.internal_class);
+                }
+            }
+        }
+        fn max_depth(
+            node: u32,
+            children: &std::collections::BTreeMap<u32, Vec<u32>>,
+            stack: &mut Vec<u32>,
+        ) -> u8 {
+            assert!(
+                !stack.contains(&node),
+                "cycle in resource table at 0x{node:x}"
+            );
+            stack.push(node);
+            let mut best = 0u8;
+            if let Some(nexts) = children.get(&node) {
+                for &ch in nexts {
+                    let sub = 1 + max_depth(ch, children, stack);
+                    if sub > best {
+                        best = sub;
+                    }
+                }
+            }
+            stack.pop();
+            best
+        }
+        let mut stack = Vec::new();
+        for r in roots {
+            let d = max_depth(r, &children, &mut stack);
+            assert!(
+                d <= MAX_RESOURCE_DEPTH && MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH,
+                "resource table depth {d} exceeds bound {MAX_RESOURCE_DEPTH}/{MAX_WALK_DEPTH}"
+            );
+        }
+    }
+
+    assert_table_depth_bounded(&resources::RESOURCES);
+    for profile in crate::profile::PROFILES {
+        assert_table_depth_bounded(profile.tables.resources);
+    }
+}
