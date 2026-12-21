@@ -547,7 +547,7 @@ def cmd_add(args) -> int:
             "invariant_diffs": gmc_facts.check_invariants(facts)}, indent=1, sort_keys=True) + "\n")
         print("  GMCAPI keys, engine map, command table")
         keys = gmc_keys.extract(tree)
-        # nvdriver sends each multi-key NVKV sequence under its first key: the release must define the keys of every
+        # lobotomy-nvdriver sends each multi-key NVKV sequence under its first key: the release must define the keys of every
         # such group as consecutive IDs, as the reference's own NVKV_SET_SEQ macros require
         bad_seq = gmc_keys.check_seq_groups(tree, keys["si"])
         if bad_seq:

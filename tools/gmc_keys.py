@@ -101,7 +101,7 @@ def engine_map(root: Path):
     last = int(lines[0].split()[1])
     pairs = [tuple(int(x) for x in line.split()) for line in lines[1:]]
     # the reference sizes its caps array NVGPU_ENGINE_CAPS_MASK_ARRAY_MAX = (RM_ENGINE_TYPE_LAST - 1) / 32 + 1;
-    # nvdriver's StaticInfo::engine_caps and engine_caps_from_gmc_masks (gsp_gmc.rs) hold ENGINE_CAPS_WORDS
+    # lobotomy-nvdriver's StaticInfo::engine_caps and engine_caps_from_gmc_masks (gsp_gmc.rs) hold ENGINE_CAPS_WORDS
     words = (last - 1) // 32 + 1
     if words > ENGINE_CAPS_WORDS:
         raise SystemExit(f"RM_ENGINE_TYPE_LAST {last:#x} needs {words} caps words; nvdriver holds "

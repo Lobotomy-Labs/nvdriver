@@ -1,6 +1,6 @@
 #!/bin/sh
 # Guest-side wrapper: stage optional /proc/driver/nvidia version/registry nodes, dump
-# nvdriver's telemetry surface, then run the sm_61 CUDA smoke test.
+# lobotomy-nvdriver's telemetry surface, then run the sm_61 CUDA smoke test.
 #
 # Host-side setup before launching via tools/vm/run_vfio_guest.py:
 #   1. Build the sm_61 smoke binary (static cudart so it uses host /usr libcuda.so.1):

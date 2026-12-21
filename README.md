@@ -1,4 +1,4 @@
-# nvdriver
+# lobotomy-nvdriver
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
